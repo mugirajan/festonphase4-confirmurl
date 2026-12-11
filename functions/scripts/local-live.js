@@ -5,9 +5,10 @@
  * Solar Super Hero certificate before anything is deployed.
  *
  *   npm run live                 OTP off: confirm with the two boxes only
- *   npm run live -- --otp        OTP on, with Firebase test numbers (code 123456)
- *   npm run live -- --otp --real-otp   real SMS to real numbers; open the link as
- *                                http://127.0.0.1:8080/... (not localhost)
+ *   npm run live -- --otp        OTP on: a real SMS code from MSG91 to the
+ *                                customer's number (2026-12-11). For a number
+ *                                that must not get an SMS, add it under the
+ *                                widget's Demo Credentials in MSG91.
  *   npm run live -- --port 8090
  *
  * What it does
@@ -86,17 +87,32 @@ if (!keyPath || !fs.existsSync(keyPath)) {
 // never in functions/.env, which `firebase deploy` would ship to production.
 process.env.GCLOUD_PROJECT = PROJECT_ID;
 process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: PROJECT_ID, storageBucket: BUCKET });
-// --real-otp: real SMS to real numbers. reCAPTCHA has to run then, and Phone
-// Auth will not send from `localhost`, so the page is served as 127.0.0.1
-// (add 127.0.0.1 to the project's Authorized domains).
-const REAL_OTP = has('real-otp');
 // Always 127.0.0.1 (2026-10-20): chat apps turn http://127.0.0.1:8080/… into a
 // tappable link but leave http://localhost:8080/… as plain text, and the page
 // posts back to this same address, so app links and runner must agree.
 const HOST = '127.0.0.1';
 process.env.CONFIRM_PUBLIC_BASE_URL = `http://${HOST}:${PORT}${CONFIRM_PATH}`;
 process.env.CONFIRM_OTP_ENABLED = has('otp') ? 'true' : 'false';
-process.env.CONFIRM_OTP_TEST_MODE = has('otp') && !REAL_OTP ? 'true' : 'false';
+// MSG91 (2026-12-11): the portal's SMS codes, and this page's with --otp, are
+// confirmed with the account's AuthKey. It is read from a file kept OUTSIDE the
+// repo — MSG91_AUTHKEY=... on a line of its own — and never from functions/.env.
+const MSG91_KEYS_FILE = process.env.MSG91_KEYS_FILE || require('node:path').join(require('node:os').homedir(), 'Downloads', 'feston-sms.txt');
+try {
+    for (const line of fs.readFileSync(MSG91_KEYS_FILE, 'utf8').split(/\r?\n/)) {
+        const m = /^\s*(MSG91_AUTHKEY|MSG91_WIDGET_ID|MSG91_TOKEN)\s*=\s*(\S+)\s*$/.exec(line);
+        if (!m) continue;
+        // The file calls the widget token MSG91_TOKEN; the config, MSG91_TOKEN_AUTH.
+        const name = m[1] === 'MSG91_TOKEN' ? 'MSG91_TOKEN_AUTH' : m[1];
+        if (!process.env[name]) process.env[name] = m[2];
+    }
+} catch {
+    /* reported below */
+}
+console.log(
+    process.env.MSG91_AUTHKEY
+        ? '  SMS codes: MSG91 AuthKey loaded.'
+        : `  SMS codes: NO MSG91 AuthKey (${MSG91_KEYS_FILE} not found or has no MSG91_AUTHKEY line) - phone codes cannot be confirmed.`,
+);
 // Email is OFF unless --mail is given (2026-10-23): with SMTP_* set in the
 // environment, --mail sends the certificate / warranty emails for registrations
 // made while the runner is up — use a Feston or your own address as the customer.
@@ -254,7 +270,7 @@ server.listen(PORT, () => {
     console.log(`  Feston confirm — LOCAL runner against ${PROJECT_ID}`);
     console.log('  ────────────────────────────────────────────────');
     console.log(`  Confirm page : http://${HOST}:${PORT}${CONFIRM_PATH}?t=<token>`);
-    console.log(`  OTP          : ${!has('otp') ? 'OFF (two boxes and Confirm)' : REAL_OTP ? 'ON, REAL SMS (open links as http://127.0.0.1:' + PORT + ')' : 'ON (Firebase test numbers, code 123456)'}`);
+    console.log(`  OTP          : ${!has('otp') ? 'OFF (two boxes and Confirm)' : 'ON, real SMS code from MSG91'}`);
     console.log(
         IS_PROD
             ? '  Database     : feston-prod (REAL) — points, registrations, certificates are real rows'

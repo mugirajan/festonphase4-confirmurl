@@ -4,9 +4,9 @@
  * The confirmation page.
  *
  * Rendered server-side as a single self-contained document. When OTP is on it
- * additionally loads the Firebase Auth SDK (from gstatic) to run Phone
- * Authentication client-side; that is the one external dependency, and only on
- * the OTP path. The customer opening this link is on a phone, often on mobile
+ * additionally loads MSG91's OTP widget script (verify.msg91.com) to send and
+ * check the SMS code; that is the one external dependency, and only on the
+ * OTP path. The customer opening this link is on a phone, often on mobile
  * data, straight after an installer handed them the screen.
  *
  * Styling follows the Feston public register page: gold hairline, Feston blue
@@ -26,9 +26,6 @@ const COMPANY_NAME = 'Feston S.E.V. Pvt. Ltd.';
 const COMPANY_ADDRESS =
     'Survey No. 308/1A/5, Chettipedu Village Thandalam Post, Sriperumpudur Taluk,<br />Thandalam, Kancheepuram, Tamil Nadu, 602105';
 const COMPANY_SITE = 'https://www.festonsev.com';
-
-/** Firebase JS SDK version loaded from gstatic on the OTP path. */
-const FIREBASE_SDK_VERSION = '10.13.2';
 
 const { FESTON_WORDMARK_DATA_URI } = require('./brand');
 const { FONT_FACE_CSS } = require('./fonts');
@@ -182,6 +179,7 @@ function styles() {
       padding: 12px; border: 1px solid #cbd5e1; border-radius: 10px; margin-bottom: 12px;
     }
     .otp-links { display: flex; justify-content: space-between; margin-top: 12px; }
+    .otp-captcha { margin: 4px 0 14px; min-height: 0; overflow-x: auto; }
     button.linkbtn { background: none; border: 0; color: ${BRAND_BLUE}; font-size: 13px; font-weight: 500; cursor: pointer; padding: 6px; font-family: inherit; }
     [hidden] { display: none !important; }
   `;
@@ -320,14 +318,15 @@ function maskPhone(e164) {
  *
  * Both acknowledgements (terms, data-for-training) must be ticked before the
  * primary button enables. With OTP on, the button sends a one-time code via
- * Firebase Phone Auth to the customer's number and the registration is POSTed
- * only after the code is verified (the server re-verifies the ID token). With
+ * MSG91 to the customer's number and the registration is POSTed only after the
+ * code is verified (the server re-checks MSG91's access token). With
  * OTP off it posts straight away. The countdown is a courtesy — the real expiry
  * is re-checked on the server when the request lands.
  */
-function renderPendingPage({ details, photos = [], expiresAt, actionUrl, token, logoUrl, otpEnabled, otpTestMode, phoneE164, firebaseConfig, marketingPreset = false }) {
+function renderPendingPage({ details, photos = [], expiresAt, actionUrl, token, logoUrl, otpEnabled, phoneE164, otpWidget, marketingPreset = false }) {
     const remaining = secondsRemaining(expiresAt);
-    const otp = !!otpEnabled && !!phoneE164;
+    // The code needs a number to go to and MSG91's widget to send it with.
+    const otp = !!otpEnabled && !!phoneE164 && !!(otpWidget && otpWidget.widgetId && otpWidget.tokenAuth);
     const masked = maskPhone(phoneE164);
     const primaryLabel = otp ? 'Verify phone &amp; register' : 'Confirm and complete registration';
     const disclaimer = otp
@@ -364,6 +363,7 @@ ${renderPhotos(photos)}
       <span>Send me offers, product updates and service reminders from Feston on WhatsApp, SMS and email. <em>Optional</em> — your warranty is the same either way, and you can ask us to stop at any time.</span>
     </label>
   </div>
+  ${otp ? '<div class="otp-captcha" id="otp-captcha"></div>' : ''}
   <button class="primary" id="confirm-btn" type="button" disabled>${primaryLabel}</button>
   <p class="disclaimer">${disclaimer}</p>
   <p class="error" id="error-text" hidden></p>
@@ -399,23 +399,21 @@ ${renderPhotos(photos)}
     Please ask for a new link from the Feston app.</p>
   </div>
 </div>
-
-<div id="recaptcha-container"></div>`;
+`;
 
     const injected =
         `var expiresAtMs = ${Number(toMillis(expiresAt)) || 0};` +
         `var actionUrl = ${JSON.stringify(actionUrl)};` +
         `var token = ${JSON.stringify(token)};` +
         `var OTP_ON = ${otp ? 'true' : 'false'};` +
-        `var PHONE = ${JSON.stringify(phoneE164 || '')};` +
-        `var FB = ${JSON.stringify(otp ? firebaseConfig : null)};` +
-        `var OTP_TEST = ${otp && otpTestMode ? 'true' : 'false'};` +
+        // MSG91 wants the number as digits with the country code and no plus.
+        `var PHONE = ${JSON.stringify(String(phoneE164 || '').replace(/\D/g, ''))};` +
+        `var WIDGET = ${JSON.stringify(otp ? { widgetId: otpWidget.widgetId, tokenAuth: otpWidget.tokenAuth } : null)};` +
         `var PRIMARY = ${JSON.stringify(otp ? 'Verify phone & register' : 'Confirm and complete registration')};`;
 
-    const imports = otp
-        ? `import { initializeApp } from 'https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-app.js';\n` +
-          `import { getAuth, RecaptchaVerifier, signInWithPhoneNumber } from 'https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-auth.js';\n`
-        : '';
+    // MSG91's widget script is loaded by the runtime itself, and only when OTP
+    // is on, so the page stays a single request otherwise.
+    const imports = '';
 
     const script =
         `<script type="module">\n` +
@@ -430,8 +428,9 @@ ${renderPhotos(photos)}
 /**
  * Client runtime for the pending page. Plain concatenated JS (no template
  * literals) so it can be embedded without escaping. Reads the `var`s injected
- * above it. The Firebase symbols (initializeApp / getAuth / RecaptchaVerifier /
- * signInWithPhoneNumber) are imported only when OTP_ON, and only referenced then.
+ * above it. With OTP_ON it loads MSG91's OTP widget script (2026-12-11), which
+ * shows an "I am human" box above the button and sends / checks the SMS code;
+ * the access token a correct code returns is what gets posted to the server.
  */
 const PAGE_RUNTIME = `
 (function () {
@@ -471,10 +470,10 @@ const PAGE_RUNTIME = `
   refreshBtn();
 
   function fail(el, msg) { el.textContent = msg; el.hidden = false; }
-  function register(idToken) {
+  function register(otpAccessToken) {
     // Marketing consent is OPTIONAL and separate (DPDP): read as ticked or not, never required.
     var payload = { token: token, acceptedTerms: true, acceptedDataForTraining: true, acceptedMarketing: !!(ackMarketing && ackMarketing.checked) };
-    if (idToken) payload.idToken = idToken;
+    if (otpAccessToken) payload.otpAccessToken = otpAccessToken;
     // POST to THIS page's own URL (same-origin; the token is already in ?t=).
     // Using the current URL rather than the absolute link base avoids a
     // cross-origin fetch when the served origin differs from that base — e.g.
@@ -489,13 +488,13 @@ const PAGE_RUNTIME = `
     return false;
   }
   function otpMessage(err) {
-    var c = (err && err.code) || '';
-    if (c.indexOf('invalid-verification-code') >= 0) return 'That code is not correct. Please try again.';
-    if (c.indexOf('code-expired') >= 0) return 'That code has expired. Tap Resend code.';
-    if (c.indexOf('too-many-requests') >= 0) return 'Too many attempts. Please wait a few minutes and try again.';
-    if (c.indexOf('quota') >= 0) return 'The SMS limit was reached. Please try again later.';
-    if (c.indexOf('missing-phone') >= 0 || c.indexOf('invalid-phone') >= 0) return 'We could not send a code to the number on file.';
-    return (err && err.message) || 'Verification failed. Please try again.';
+    var m = String((err && (err.message || err.error || err.msg)) || (typeof err === 'string' ? err : '')).trim();
+    var l = m.toLowerCase();
+    if (l.indexOf('captcha') >= 0) return 'Please tick the "I am human" box above, then try again.';
+    if (l.indexOf('expire') >= 0) return 'That code has expired. Tap Resend code.';
+    if (l.indexOf('invalid') >= 0 || l.indexOf('not match') >= 0 || l.indexOf('incorrect') >= 0 || l.indexOf('wrong') >= 0) return 'That code is not correct. Please try again.';
+    if (l.indexOf('limit') >= 0 || l.indexOf('block') >= 0 || l.indexOf('too many') >= 0 || l.indexOf('max') >= 0) return 'Too many attempts. Please wait a few minutes and try again.';
+    return m || 'Verification failed. Please try again.';
   }
 
   function confirmNoOtp() {
@@ -506,51 +505,99 @@ const PAGE_RUNTIME = `
     }).catch(function (err) { btn.disabled = false; btn.textContent = PRIMARY; fail(errorText, err.message); });
   }
 
-  var auth = null, verifier = null, confirmation = null;
-  function ensureVerifier() {
-    if (!auth) {
-      auth = getAuth(initializeApp(FB));
-      // Testing only: bypass the reCAPTCHA app check so a Firebase TEST number +
-      // fixed code verifies without a real reCAPTCHA/SMS. Off in production.
-      if (OTP_TEST) { try { auth.settings.appVerificationDisabledForTesting = true; } catch (e) {} }
-    }
-    if (!verifier) { verifier = new RecaptchaVerifier(auth, 'recaptcha-container', { size: 'invisible' }); }
-    return verifier;
+  // --- MSG91 OTP widget ----------------------------------------------------
+  // exposeMethods: the widget draws nothing but its captcha box; this page
+  // keeps its own screens and calls window.sendOtp / verifyOtp / retryOtp.
+  var widgetState = 'idle', reqId = '';
+  function text(d) { return (d && typeof d.message === 'string') ? d.message : (typeof d === 'string' ? d : ''); }
+  function bad(d) { return !!(d && (d.type === 'error' || d.hasError === true)); }
+  function loadWidget() {
+    if (widgetState !== 'idle') return;
+    widgetState = 'loading';
+    window.configuration = {
+      widgetId: WIDGET.widgetId, tokenAuth: WIDGET.tokenAuth, exposeMethods: true, captchaRenderId: 'otp-captcha',
+      success: function () {}, failure: function () {}
+    };
+    var s = document.createElement('script');
+    s.src = 'https://verify.msg91.com/otp-provider.js';
+    s.charset = 'utf-8';
+    s.onload = function () {
+      try { window.initSendOTP(window.configuration); widgetState = 'ready'; } catch (e) { widgetState = 'failed'; }
+    };
+    s.onerror = function () { widgetState = 'failed'; };
+    document.head.appendChild(s);
+  }
+  function showCodeScreen() {
+    actionArea.hidden = true; detailsCard.hidden = true; expiryNotice.hidden = true; otpArea.hidden = false;
+    otpError.hidden = true;
+    if (otpCode) { otpCode.value = ''; otpCode.focus(); }
   }
   function sendOtp() {
-    errorText.hidden = true; btn.disabled = true; btn.textContent = 'Sending code...';
-    var v;
-    try { v = ensureVerifier(); } catch (e) { btn.disabled = false; btn.textContent = PRIMARY; fail(errorText, 'Could not start phone verification.'); return; }
-    signInWithPhoneNumber(auth, PHONE, v).then(function (res) {
-      confirmation = res;
-      actionArea.hidden = true; detailsCard.hidden = true; expiryNotice.hidden = true; otpArea.hidden = false;
-      if (otpCode) { otpCode.value = ''; otpCode.focus(); }
-    }).catch(function (err) {
-      btn.disabled = false; btn.textContent = PRIMARY;
+    errorText.hidden = true;
+    if (widgetState !== 'ready' || typeof window.sendOtp !== 'function') {
+      fail(errorText, widgetState === 'failed'
+        ? 'Phone verification could not load. Check your connection and reload this page.'
+        : 'Phone verification is still loading. Please try again in a moment.');
+      return;
+    }
+    if (typeof window.isCaptchaVerified === 'function' && !window.isCaptchaVerified()) {
+      fail(errorText, 'Please tick the "I am human" box above, then tap the button again.');
+      return;
+    }
+    btn.disabled = true; btn.textContent = 'Sending code...';
+    var settled = false;
+    function failed(err) {
+      if (settled) return; settled = true;
+      btn.disabled = !bothChecked(); btn.textContent = PRIMARY;
       fail(errorText, otpMessage(err));
-    });
+    }
+    var timer = setTimeout(function () { failed({ message: 'The code request did not come back. Please try again.' }); }, 45000);
+    try {
+      window.sendOtp(PHONE, function (data) {
+        clearTimeout(timer);
+        if (bad(data)) { failed(data); return; }
+        if (settled) return; settled = true;
+        reqId = text(data);
+        btn.disabled = !bothChecked(); btn.textContent = PRIMARY;
+        showCodeScreen();
+      }, function (err) { clearTimeout(timer); failed(err); });
+    } catch (e) { clearTimeout(timer); failed(e); }
+  }
+  function resendOtp() {
+    if (!reqId || typeof window.retryOtp !== 'function') { otpArea.hidden = true; actionArea.hidden = false; detailsCard.hidden = false; expiryNotice.hidden = false; sendOtp(); return; }
+    otpError.hidden = true; otpResendBtn.disabled = true;
+    // null: the widget's own default resend channel (SMS).
+    window.retryOtp(null, function (data) {
+      otpResendBtn.disabled = false;
+      if (bad(data)) { fail(otpError, otpMessage(data)); return; }
+      fail(otpError, 'A new code has been sent.');
+    }, function (err) { otpResendBtn.disabled = false; fail(otpError, otpMessage(err)); }, reqId);
   }
   function verifyOtp() {
     var code = (otpCode.value || '').replace(/\\D/g, '');
     if (code.length < 6) { fail(otpError, 'Enter the 6-digit code.'); return; }
-    if (!confirmation) { fail(otpError, 'Please tap Resend code.'); return; }
+    if (typeof window.verifyOtp !== 'function') { fail(otpError, 'Please tap Resend code.'); return; }
     otpError.hidden = true; otpVerifyBtn.disabled = true; otpVerifyBtn.textContent = 'Verifying...';
-    confirmation.confirm(code)
-      .then(function (cred) { return cred.user.getIdToken(); })
-      .then(function (idToken) { return register(idToken); })
-      .then(function (r) {
-        if (done(r)) return;
-        throw new Error((r.body && r.body.message) || 'Could not complete the registration.');
-      })
-      .catch(function (err) { otpVerifyBtn.disabled = false; otpVerifyBtn.textContent = 'Verify & register'; fail(otpError, otpMessage(err)); });
+    function failed(err) { otpVerifyBtn.disabled = false; otpVerifyBtn.textContent = 'Verify & register'; fail(otpError, otpMessage(err)); }
+    try {
+      window.verifyOtp(code, function (data) {
+        var accessToken = text(data);
+        if (bad(data) || !accessToken) { failed(data); return; }
+        register(accessToken).then(function (r) {
+          if (done(r)) return;
+          throw new Error((r.body && r.body.message) || 'Could not complete the registration.');
+        }).catch(failed);
+      }, failed, reqId || undefined);
+    } catch (e) { failed(e); }
   }
+  if (OTP_ON) loadWidget();
 
   btn.addEventListener('click', function () {
     if (!bothChecked()) return;
     if (OTP_ON) { sendOtp(); } else { confirmNoOtp(); }
   });
   if (otpVerifyBtn) otpVerifyBtn.addEventListener('click', verifyOtp);
-  if (otpResendBtn) otpResendBtn.addEventListener('click', function () { sendOtp(); });
+  if (otpResendBtn) otpResendBtn.addEventListener('click', function () { resendOtp(); });
   if (otpBackBtn) otpBackBtn.addEventListener('click', function () { otpArea.hidden = true; actionArea.hidden = false; detailsCard.hidden = false; expiryNotice.hidden = false; btn.disabled = !bothChecked(); btn.textContent = PRIMARY; });
 })();`;
 

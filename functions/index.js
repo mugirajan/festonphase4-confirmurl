@@ -20,8 +20,9 @@
  * stored deadline on read and re-checked inside the confirming transaction, and
  * confirming twice returns the first registration rather than making a second.
  *
- * OTP is specified for this flow but not yet implemented — see `verifyOtp` in
- * `handleConfirm` for the seam it drops into. Until then the token alone
+ * With OTP on, the customer also verifies their phone on the page: MSG91's OTP
+ * widget sends and checks the code (2026-12-11), and `handleConfirm` asks MSG91
+ * which number that was before it writes. With OTP off the token alone
  * authorises the write.
  */
 
@@ -31,7 +32,12 @@ const cors = require('cors')({ origin: true });
 
 admin.initializeApp();
 
-const { LOGO_URL, linkFor, FIREBASE_WEB_CONFIG, OTP_ENABLED, OTP_TEST_MODE } = require('./lib/config');
+const { LOGO_URL, linkFor, OTP_ENABLED, MSG91_WIDGET_ID, MSG91_TOKEN_AUTH, MSG91_AUTHKEY } = require('./lib/config');
+const msg91 = require('./lib/msg91');
+
+/** Which mobile number an MSG91 widget access token was issued for. */
+const verifyOtpAccessToken = (accessToken) =>
+    msg91.verifyAccessToken(accessToken, { authkey: MSG91_AUTHKEY, logger: functions.logger });
 const { isValidToken } = require('./lib/tokens');
 const { isExpired } = require('./lib/expiry');
 const { buildDetailsFromRegistration, hasAnyDetail, installPhotosFrom } = require('./lib/snapshot');
@@ -200,6 +206,27 @@ exports.confirm = functions.https.onRequest((req, res) => {
             } catch (error) {
                 functions.logger.error('company-email-otp failed', error);
                 return sendJson(res, 500, { status: 'error', message: 'Could not process the code. Please try again.' });
+            }
+        }
+
+        // SMS code, verified by MSG91's widget in the browser (2026-12-11):
+        // swap its access token for a verified number, a sign-in, or a number
+        // linked to the caller's account. See lib/phone-otp-exchange.js.
+        if (req.method === 'POST' && action === 'phone-otp-exchange') {
+            try {
+                // eslint-disable-next-line global-require
+                const { phoneOtpExchange } = require('./lib/phone-otp-exchange');
+                const result = await phoneOtpExchange({
+                    auth: admin.auth(),
+                    verifyAccessToken: verifyOtpAccessToken,
+                    authorization: req.get('authorization'),
+                    body: req.body,
+                    logger: functions.logger,
+                });
+                return sendJson(res, result.status, result.body);
+            } catch (error) {
+                functions.logger.error('phone-otp-exchange failed', error);
+                return sendJson(res, 500, { status: 'error', message: 'Could not confirm the code. Please try again.' });
             }
         }
 
@@ -407,9 +434,8 @@ async function handlePage(res, token) {
             token,
             logoUrl: LOGO_URL,
             otpEnabled: OTP_ENABLED,
-            otpTestMode: OTP_TEST_MODE,
             phoneE164,
-            firebaseConfig: FIREBASE_WEB_CONFIG,
+            otpWidget: { widgetId: MSG91_WIDGET_ID, tokenAuth: MSG91_TOKEN_AUTH },
             // The customer already said yes in the app (their own registration
             // only): the box arrives ticked. Still theirs to untick, and what is
             // POSTed on confirm is what gets recorded.
@@ -421,10 +447,10 @@ async function handlePage(res, token) {
 /**
  * POST ?t=<token> — the customer tapped confirm.
  *
- * OTP goes here. The handoff spec puts a phone verification between the review
- * and the write; when a provider is chosen, verify before calling
- * `completeRegistration` and return 401 on failure. Everything downstream of
- * this point already assumes it may be called more than once.
+ * The phone verification sits between the review and the write: with OTP on,
+ * the page sends MSG91's access token and nothing is written until MSG91 has
+ * said which number it belongs to. Everything downstream of this point already
+ * assumes it may be called more than once.
  */
 async function handleConfirm(req, res, token) {
     const body = (req.body && typeof req.body === 'object') ? req.body : {};
@@ -445,25 +471,27 @@ async function handleConfirm(req, res, token) {
         });
     }
 
-    // OTP: verify the Firebase phone-auth ID token and take the verified phone
-    // FROM the token (never from the client body). store re-checks it against
-    // the pending record's customer.
+    // OTP: MSG91's widget checked the code in the browser and gave it an access
+    // token. Ask MSG91 which number that token is for and take the verified
+    // phone FROM that answer (never from the client body). store re-checks it
+    // against the pending record's customer.
     let verifiedPhone;
     if (OTP_ENABLED) {
-        const idToken = asString(body.idToken);
-        if (!idToken) {
+        const accessToken = asString(body.otpAccessToken);
+        if (!accessToken) {
             return sendJson(res, 401, { status: 'otp-required', message: 'Phone verification is required.' });
         }
-        try {
-            const decoded = await admin.auth().verifyIdToken(idToken);
-            verifiedPhone = asString(decoded && decoded.phone_number);
-        } catch (error) {
-            functions.logger.warn('confirm: ID token verification failed', error);
-            return sendJson(res, 401, { status: 'otp-invalid', message: 'Phone verification failed. Please try again.' });
+        const checked = await verifyOtpAccessToken(accessToken);
+        if (!checked.ok) {
+            const down = checked.reason === 'not-configured' || checked.reason === 'unreachable';
+            return sendJson(res, down ? 503 : 401, {
+                status: 'otp-invalid',
+                message: down
+                    ? 'Phone verification is unavailable right now. Please try again in a moment.'
+                    : 'Phone verification failed. Please request a new code.',
+            });
         }
-        if (!verifiedPhone) {
-            return sendJson(res, 401, { status: 'otp-invalid', message: 'Phone verification failed. Please try again.' });
-        }
+        verifiedPhone = checked.phone;
     }
 
     const result = await store.completeRegistration(token, {

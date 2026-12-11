@@ -70,11 +70,12 @@ const FIREBASE_WEB_CONFIG = {
 };
 
 /**
- * When true, the customer must pass a phone OTP (Firebase Phone Auth) before the
- * registration is written; the server verifies the resulting ID token and that
- * its phone number matches the pending record. Defaults ON. Set
- * CONFIRM_OTP_ENABLED=false to fall back to token-only confirmation (e.g. before
- * Phone Auth is enabled / billed on the project).
+ * When true, the customer must pass a phone OTP before the registration is
+ * written. The code is sent and checked by MSG91's OTP widget (2026-12-11;
+ * Firebase Phone Auth before that, whose SMS never reached real Indian
+ * numbers); the server asks MSG91 which number the widget's access token was
+ * issued for and checks it against the pending record. Defaults ON. Set
+ * CONFIRM_OTP_ENABLED=false to fall back to token-only confirmation.
  */
 const OTP_ENABLED = String(process.env.CONFIRM_OTP_ENABLED || 'true').toLowerCase() !== 'false';
 
@@ -85,6 +86,18 @@ const OTP_ENABLED = String(process.env.CONFIRM_OTP_ENABLED || 'true').toLowerCas
  * turns off the anti-abuse gate. Off by default.
  */
 const OTP_TEST_MODE = String(process.env.CONFIRM_OTP_TEST_MODE || 'false').toLowerCase() === 'true';
+
+/**
+ * MSG91 OTP widget (2026-12-11).
+ *
+ * The widget id and the widget token are PUBLIC: they sit in the page, like
+ * the Firebase web config above. The AuthKey is the account's secret and has
+ * no default — without it no code can be confirmed and the OTP step answers
+ * 503. Set MSG91_AUTHKEY in the function's environment, never in source.
+ */
+const MSG91_WIDGET_ID = process.env.MSG91_WIDGET_ID || '366c6b67466f393738313839';
+const MSG91_TOKEN_AUTH = process.env.MSG91_TOKEN_AUTH || '598202TYBcxK4dV6b1ba95dP1';
+const MSG91_AUTHKEY = process.env.MSG91_AUTHKEY || '';
 
 function linkFor(token) {
     return `${PUBLIC_BASE_URL}?t=${encodeURIComponent(token)}`;
@@ -195,6 +208,9 @@ module.exports = {
     FIREBASE_WEB_CONFIG,
     OTP_ENABLED,
     OTP_TEST_MODE,
+    MSG91_WIDGET_ID,
+    MSG91_TOKEN_AUTH,
+    MSG91_AUTHKEY,
     TTL_MINUTES,
     TTL_HOURS,
     linkFor,
