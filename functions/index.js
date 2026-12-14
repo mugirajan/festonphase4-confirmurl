@@ -230,6 +230,54 @@ exports.confirm = functions.https.onRequest((req, res) => {
             }
         }
 
+        // Team & Access (2026-12-14): a Feston admin gives staff a login and
+        // ticks the sections each may change. Feston admin ID token required;
+        // see lib/team-access.js.
+        if (req.method === 'POST' && action === 'team-access') {
+            try {
+                // eslint-disable-next-line global-require
+                const { teamAccess } = require('./lib/team-access');
+                // eslint-disable-next-line global-require
+                const { getTransport, smtpConfig } = require('./lib/mailer');
+                const transport = getTransport();
+                const result = await teamAccess({
+                    auth: admin.auth(),
+                    firestore: admin.firestore(),
+                    authorization: req.get('authorization'),
+                    body: req.body,
+                    mail: transport ? { transport, from: smtpConfig().from } : null,
+                    origin: asString(req.get('origin')),
+                    serverTimestamp: () => admin.firestore.FieldValue.serverTimestamp(),
+                    logger: functions.logger,
+                });
+                return sendJson(res, result.status, result.body);
+            } catch (error) {
+                functions.logger.error('team-access failed', error);
+                return sendJson(res, 500, { status: 'error', message: 'Could not complete that. Please try again.' });
+            }
+        }
+
+        // Staff activity (2026-12-14): what each Team & Access login changed in
+        // the portal. Staff add to it, Feston admins read it; see
+        // lib/staff-activity.js.
+        if (req.method === 'POST' && action === 'staff-activity') {
+            try {
+                // eslint-disable-next-line global-require
+                const { staffActivity } = require('./lib/staff-activity');
+                const result = await staffActivity({
+                    auth: admin.auth(),
+                    firestore: admin.firestore(),
+                    authorization: req.get('authorization'),
+                    body: req.body,
+                    logger: functions.logger,
+                });
+                return sendJson(res, result.status, result.body);
+            } catch (error) {
+                functions.logger.error('staff-activity failed', error);
+                return sendJson(res, 500, { status: 'error', message: 'Could not complete that. Please try again.' });
+            }
+        }
+
         // Verbal-consent fallback (slide 13): Feston support records a phone
         // call and completes the registration. Staff ID token required; see
         // lib/verbal-consent.js for what it checks and why expiry is waived.

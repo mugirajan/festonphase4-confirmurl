@@ -45,7 +45,12 @@ async function staffFromToken({ firestore, verifyIdToken, authorization, logger 
     if (!snap.exists) return null;
     const d = snap.data() || {};
     const role = str(d.role).toLowerCase();
-    if (!STAFF_ROLES.has(role)) return null;
+    // A Team & Access login (role `staff`) may record a call only when the
+    // Consent Callbacks & OTP Audit section is ticked for it (2026-12-14).
+    if (role === 'staff') {
+        // eslint-disable-next-line global-require
+        if (!require('./team-access').mayEditSection(d, 'consent-otp')) return null;
+    } else if (!STAFF_ROLES.has(role)) return null;
     return { uid, name: str(d.name) || str(d.email) || uid, role };
 }
 
