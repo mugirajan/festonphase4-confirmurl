@@ -234,7 +234,7 @@ async function teamAccess({ auth, firestore, authorization, body, mail, origin, 
         if (!label) return bad('Give the menu a name.');
         const path = pagePath(b.slug);
         if (!path) return bad('Give the page slug as it shows in the address bar, for example components/tickets. Letters, numbers, - and / only.');
-        if (NEVER_PATHS.some((n) => path === n || path.startsWith(n + '/'))) return bad('That page stays with Feston admins and cannot be given out.');
+        if (NEVER_PATHS.some((n) => path === n || path.startsWith(n + '/'))) return bad('That page cannot be given out. Three menus stay with Feston admins only: Admin, Team & Access and Staff Activity.');
         const custom = await readCustom();
         const id = CUSTOM_PREFIX + path;
         if (custom.some((c) => c.id === id)) return reply(409, { status: 'exists', message: 'A section for that page already exists.' });
@@ -288,6 +288,8 @@ async function teamAccess({ auth, firestore, authorization, body, mail, origin, 
                     sections: effectiveSections(data),
                     status: (u && u.disabled) || data.active === false ? 'disabled' : 'active',
                     lastSignIn: (u && u.metadata && u.metadata.lastSignInTime) || '',
+                    // When the sign-in account was made: the staff table's "Newest" sort.
+                    createdAt: (u && u.metadata && u.metadata.creationTime) || '',
                     hasLogin: !!u,
                 };
             })
